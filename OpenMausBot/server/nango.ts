@@ -22,6 +22,8 @@ interface IntegrationContext {
   commsToken: string;
   botId: string;
   threadId: string;
+  /** The integrations this bot may reach; the turn's Nango session is pinned to them alone. */
+  integrationIds?: readonly string[];
 }
 
 interface PinnedConnection {
@@ -29,10 +31,30 @@ interface PinnedConnection {
   connectionId: string;
 }
 
+/** One integration the Nango project is configured for: what the app may offer to connect. */
+export interface NangoIntegration {
+  integrationId: string;
+  label: string;
+  provider: string;
+  logo?: string;
+  /** Credential fields still missing on the integration; a non-empty list means it cannot connect yet. */
+  missingFields: string[];
+}
+
 const connectionsResponseSchema = z.object({
   connections: z.array(z.object({
     connection_id: z.string(),
     provider_config_key: z.string(),
+  })).default([]),
+});
+
+const integrationsResponseSchema = z.object({
+  data: z.array(z.object({
+    unique_key: z.string(),
+    display_name: z.string(),
+    provider: z.string(),
+    logo: z.string().optional(),
+    missing_fields: z.array(z.string()).default([]),
   })).default([]),
 });
 
@@ -99,37 +121,113 @@ async function api(cfg: AppConfig, path: string, init: RequestInit = {}): Promis
   return response;
 }
 
-let connectionsCache: { at: number; identity: string; pinned: PinnedConnection[] } | null = null;
-let connectionsRequest: { identity: string; pinned: Promise<PinnedConnection[]> } | null = null;
+/** The deployment's own limit on which integrations any bot may reach; empty means every one. */
+function allowList(cfg: AppConfig): Set<string> | null {
+  const listed = cfg.nango?.integrations ?? [];
+  return listed.length ? new Set(listed) : null;
+}
 
-/** One connection per integration, in the order Nango lists them; a configured `integrations` list narrows it. */
-export async function connections(cfg: AppConfig, options: { fresh?: boolean } = {}): Promise<PinnedConnection[]> {
-  if (!configured(cfg)) return [];
+interface Connection {
+  integrationId: string;
+  connectionId: string;
+}
+
+const INTEGRATIONS_CACHE_MS = 60_000;
+
+let connectionsCache: { at: number; identity: string; connections: Connection[] } | null = null;
+let connectionsRequest: { identity: string; connections: Promise<Connection[]> } | null = null;
+let integrationsCache: { at: number; identity: string; integrations: NangoIntegration[] } | null = null;
+
+/** Every connection the project holds, sorted by id: the unfiltered list both the pins and the grid read. */
+async function allConnections(cfg: AppConfig, fresh = false): Promise<Connection[]> {
   const key = identity(cfg);
-  if (!options.fresh && connectionsCache?.identity === key && Date.now() - connectionsCache.at < CONNECTIONS_CACHE_MS) {
-    return connectionsCache.pinned;
+  if (!fresh && connectionsCache?.identity === key && Date.now() - connectionsCache.at < CONNECTIONS_CACHE_MS) {
+    return connectionsCache.connections;
   }
-  if (connectionsRequest?.identity === key) return connectionsRequest.pinned;
+  if (connectionsRequest?.identity === key) return connectionsRequest.connections;
   const read = (async () => {
     const response = await api(cfg, "/connections");
     const body = connectionsResponseSchema.parse(await response.json());
-    const wanted = cfg.nango?.integrations?.length ? new Set(cfg.nango.integrations) : null;
-    const byIntegration = new Map<string, string>();
-    for (const connection of [...body.connections].sort((a, b) => a.connection_id.localeCompare(b.connection_id))) {
-      const integrationId = connection.provider_config_key;
-      if (wanted && !wanted.has(integrationId)) continue;
-      if (!byIntegration.has(integrationId)) byIntegration.set(integrationId, connection.connection_id);
-    }
-    const pinned = [...byIntegration].map(([integrationId, connectionId]) => ({ integrationId, connectionId }));
-    connectionsCache = { at: Date.now(), identity: key, pinned };
-    return pinned;
+    const connections = [...body.connections]
+      .sort((a, b) => a.connection_id.localeCompare(b.connection_id))
+      .map((connection) => ({ integrationId: connection.provider_config_key, connectionId: connection.connection_id }));
+    connectionsCache = { at: Date.now(), identity: key, connections };
+    return connections;
   })();
-  connectionsRequest = { identity: key, pinned: read };
+  connectionsRequest = { identity: key, connections: read };
   try {
     return await read;
   } finally {
-    if (connectionsRequest?.pinned === read) connectionsRequest = null;
+    if (connectionsRequest?.connections === read) connectionsRequest = null;
   }
+}
+
+/** Every connection the deployment allows, for the app's list and the account picker. */
+export async function connectionList(cfg: AppConfig, options: { fresh?: boolean } = {}): Promise<Connection[]> {
+  if (!configured(cfg)) return [];
+  const all = await allConnections(cfg, options.fresh);
+  const allowed = allowList(cfg);
+  return allowed ? all.filter((connection) => allowed.has(connection.integrationId)) : all;
+}
+
+/** One connection per integration, in the order Nango lists them: the person's active account when they chose one.
+ * `integrationIds` is the bot's own grant, which can only narrow what the deployment allows. */
+export async function connections(
+  cfg: AppConfig,
+  options: { integrationIds?: readonly string[]; fresh?: boolean } = {},
+): Promise<PinnedConnection[]> {
+  if (!configured(cfg)) return [];
+  const all = await connectionList(cfg, options);
+  const only = options.integrationIds?.length ? new Set(options.integrationIds) : null;
+  const active = cfg.nango?.activeConnections ?? {};
+  const byIntegration = new Map<string, string[]>();
+  for (const connection of all) {
+    if (only && !only.has(connection.integrationId)) continue;
+    const found = byIntegration.get(connection.integrationId);
+    if (found) found.push(connection.connectionId);
+    else byIntegration.set(connection.integrationId, [connection.connectionId]);
+  }
+  return [...byIntegration].map(([integrationId, ids]) => ({
+    integrationId,
+    connectionId: ids.includes(active[integrationId] ?? "") ? active[integrationId]! : ids[0]!,
+  }));
+}
+
+/** The integrations the project is configured for: exactly the apps the person can connect. */
+export async function integrations(cfg: AppConfig, options: { fresh?: boolean } = {}): Promise<NangoIntegration[]> {
+  if (!configured(cfg)) return [];
+  const allowed = cfg.nango?.integrations ?? [];
+  const key = `${identity(cfg)}\0${allowed.join(",")}`;
+  if (!options.fresh && integrationsCache?.identity === key && Date.now() - integrationsCache.at < INTEGRATIONS_CACHE_MS) {
+    return integrationsCache.integrations;
+  }
+  const response = await api(cfg, "/integrations");
+  const body = integrationsResponseSchema.parse(await response.json());
+  const limit = allowList(cfg);
+  const list = body.data
+    .filter((integration) => !limit || limit.has(integration.unique_key))
+    .map((integration) => ({
+      integrationId: integration.unique_key,
+      label: integration.display_name || integration.unique_key,
+      provider: integration.provider,
+      ...(integration.logo ? { logo: integration.logo } : {}),
+      missingFields: integration.missing_fields,
+    }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+  integrationsCache = { at: Date.now(), identity: key, integrations: list };
+  return list;
+}
+
+/** Revokes one connection at Nango; the next turn mints a session without it. */
+export async function deleteConnection(cfg: AppConfig, integrationId: string, connectionId: string): Promise<void> {
+  await api(
+    cfg,
+    `/connections/${encodeURIComponent(connectionId)}?provider_config_key=${encodeURIComponent(integrationId)}`,
+    { method: "DELETE" },
+  );
+  connectionsCache = null;
+  connectionsRequest = null;
+  forgetAgentSession();
 }
 
 interface AgentSession {
@@ -170,7 +268,10 @@ async function createAgentSession(cfg: AppConfig, pinned: readonly PinnedConnect
   };
 }
 
-async function ensureAgentSession(cfg: AppConfig, options: { fresh?: boolean } = {}): Promise<AgentSession | null> {
+async function ensureAgentSession(
+  cfg: AppConfig,
+  options: { fresh?: boolean; integrationIds?: readonly string[] } = {},
+): Promise<AgentSession | null> {
   const pinned = await connections(cfg, options);
   if (!pinned.length) return null;
   const key = sessionKey(cfg, pinned);
@@ -194,7 +295,7 @@ function forgetAgentSession(): void {
 
 export async function mcpIntegration(cfg: AppConfig, context: IntegrationContext): Promise<NangoMcpIntegration | null> {
   if (!configured(cfg)) return null;
-  const pinned = await connections(cfg).catch((error) => {
+  const pinned = await connections(cfg, { integrationIds: context.integrationIds }).catch((error) => {
     console.warn(`[nango] connections are unavailable: ${error instanceof Error ? error.message : String(error)}`);
     return [] as PinnedConnection[];
   });
@@ -204,6 +305,7 @@ export async function mcpIntegration(cfg: AppConfig, context: IntegrationContext
     args: [SPAWNED_PROXIES.connectors],
     env: {
       ELECTRON_RUN_AS_NODE: "1",
+      OMB_CONNECTOR_PROVIDER: "nango",
       OMB_CONNECTOR_UPSTREAM_URL: `${context.harnessUrl}/api/internal/connectors/nango/mcp`,
       OMB_CONNECTOR_UPSTREAM_HEADERS: JSON.stringify({ authorization: `Bearer ${context.commsToken}` }),
       OMB_HARNESS_URL: context.harnessUrl,
@@ -221,14 +323,17 @@ export interface RelayResult {
   transportSessionId?: string;
 }
 
-export async function relayMcp(
-  cfg: AppConfig,
-  payload: unknown,
-  transportSessionId?: string,
-  beforeSend?: () => void,
-  signal?: AbortSignal,
-): Promise<RelayResult> {
-  let session = await ensureAgentSession(cfg);
+export interface RelayOptions {
+  transportSessionId?: string;
+  beforeSend?: () => void;
+  signal?: AbortSignal;
+  /** The bot's integrations: the session the frame runs in is pinned to them alone. */
+  integrationIds?: readonly string[];
+}
+
+export async function relayMcp(cfg: AppConfig, payload: unknown, options: RelayOptions = {}): Promise<RelayResult> {
+  const { transportSessionId, beforeSend, signal, integrationIds } = options;
+  let session = await ensureAgentSession(cfg, { integrationIds });
   if (!session) throw new Error("No Nango connection is available");
   // Discovery may await I/O: check turn authority right before dispatch.
   beforeSend?.();
@@ -236,7 +341,7 @@ export async function relayMcp(
   if (response.status === 401 || response.status === 404) {
     // The session ended or expired: mint another once, then resend the same frame.
     forgetAgentSession();
-    session = await ensureAgentSession(cfg, { fresh: true });
+    session = await ensureAgentSession(cfg, { fresh: true, integrationIds });
     if (!session) throw new Error("No Nango connection is available");
     beforeSend?.();
     response = await send(session, payload, transportSessionId, signal);

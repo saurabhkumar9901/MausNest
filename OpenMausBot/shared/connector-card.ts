@@ -1,7 +1,8 @@
 export interface ConnectorCardData {
-  /** What the card connects: a Composio app (absent or "composio"), or a sign-in to an MCP server ("mcp"). */
-  source?: "composio" | "mcp";
-  /** Composio toolkit slug, or the MCP server's name. It is validated server-side before every action. */
+  /** What the card connects: a Composio app (absent or "composio"), a sign-in to an MCP server ("mcp"), or an app
+   * the workspace's own Nango runtime holds ("nango"). */
+  source?: "composio" | "mcp" | "nango";
+  /** Composio toolkit slug, the MCP server's name, or the Nango integration id. It is validated server-side before every action. */
   slug: string;
   label: string;
   description: string;

@@ -5,6 +5,12 @@ export interface ConnectorStatus {
   pending?: boolean;
   status?: string;
   accounts?: ConnectorAccount[];
+  /** Which runtime owns the app: absent means Composio, as every app was before Nango. */
+  source?: "nango";
+  /** The app's own name and logo, for a source the Composio catalogue cannot describe. */
+  label?: string;
+  logo?: string | null;
+  integrationId?: string;
 }
 
 export interface ConnectorAccount {

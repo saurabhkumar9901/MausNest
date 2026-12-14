@@ -1,4 +1,5 @@
 import type { ConnectorScope, ConnectorScopes } from "../../shared/connector-scopes";
+import { nangoIntegrationId } from "../../shared/nango-apps";
 import type { ConnectorToolGrant } from "../../shared/wire";
 import { isConnectorToolsRecordShape } from "./connector-grants";
 
@@ -6,6 +7,7 @@ interface AccessBot {
   composio?: boolean;
   connectorScopes?: ConnectorScopes;
   connectorTools?: Record<string, ConnectorToolGrant>;
+  nango?: string[];
 }
 
 /** A tool list without the app gives the bot none of its tools, whatever its scope. */
@@ -14,7 +16,10 @@ function toolsLeaveOut(bot: AccessBot, slug: string): boolean {
 }
 
 export function botAppScope(bot: AccessBot, slug: string): ConnectorScope | null {
-  if (bot.composio === false || toolsLeaveOut(bot, slug)) return null;
+  if (bot.composio === false) return null;
+  const integrationId = nangoIntegrationId(slug);
+  if (integrationId) return bot.nango === undefined || bot.nango.includes(integrationId) ? "write" : null;
+  if (toolsLeaveOut(bot, slug)) return null;
   if (!bot.connectorScopes) return "write";
   return bot.connectorScopes.apps[slug] ?? null;
 }

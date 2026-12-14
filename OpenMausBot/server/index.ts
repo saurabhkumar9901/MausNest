@@ -28,6 +28,7 @@ import { queuedBehindPersonText, turnWaitedOnPerson, UnansweredApprovals } from 
 import { createPersonWaits } from "./host/person-waits.ts"; import { askToolName, createAskCards } from "./host/ask-cards.ts"; import { createQuestionRouting } from "./host/question-routing.ts"; import { workThreadFor } from "./host/work-thread.ts"; import { anyCardLive, closedByStop, resumableCards as cardsWaitedOn } from "./host/resumable-cards.ts"; import { createMcpChat } from "./host/mcp-chat.ts"; import { isCardOwnerLive, isMcpSignInCard } from "./host/mcp-sign-in-cards.ts";
 import { assertRequestTarget, guardedRequestPath, requestConflict, requestNeedsInput } from "./guarded-requests.ts";
 import { botAvatarUrlFromStoredPath } from "../shared/bot-avatar.ts";
+import { nangoSlug } from "../shared/nango-apps.ts";
 import { BOT_PROFILE_LIMITS } from "../shared/bot-profile.ts";
 import { CLOUD_COMPUTER_BUSY_ERROR } from "../shared/computer-contention.ts";
 import { failedTurnTool } from "../shared/failed-turn.ts";
@@ -2425,10 +2426,46 @@ function highlevelIntegration(bot: BotRecord, turn: { threadId: string; generati
 } const emailIntegration = (bot: BotRecord, turn: { threadId: string; generation: string }) => emailHost.integration(bot, () => mintInternalCapability({ botId: bot.id, ...turn, kind: "email", depth: 0, skillAuthoring: false, createdBots: 0, openedThreads: 0 }), `http://127.0.0.1:${PORT}`);
 
 /** A Nango bridge exists only while an app is connected; each app call still rides the engine's normal permission flow. */
-function nangoIntegration(bot: Pick<BotRecord, "id">, threadId: string, generation: string) {
+/** The Nango apps in the shared connected-apps inventory, with each connection as one of their accounts. */
+async function nangoServiceStates(): Promise<Record<string, {
+  source: "nango"; integrationId: string; label: string; logo: string | null;
+  connected: boolean; pending: boolean; status: string; accounts: Array<{ id: string; status: string }>;
+}>> {
+  if (!nango.configured(cfg)) return {};
+  try {
+    const [integrations, connections, pinned] = await Promise.all([
+      nango.integrations(cfg), nango.connectionList(cfg), nango.connections(cfg),
+    ]);
+    const byIntegration = new Map<string, string[]>();
+    for (const connection of connections) {
+      const found = byIntegration.get(connection.integrationId);
+      if (found) found.push(connection.connectionId);
+      else byIntegration.set(connection.integrationId, [connection.connectionId]);
+    }
+    const current = new Map(pinned.map((connection) => [connection.integrationId, connection.connectionId]));
+    return Object.fromEntries(integrations.map((integration) => {
+      const ids = byIntegration.get(integration.integrationId) ?? [];
+      return [nangoSlug(integration.integrationId), {
+        source: "nango" as const,
+        integrationId: integration.integrationId,
+        label: integration.label,
+        logo: integration.logo ?? null,
+        connected: ids.length > 0,
+        pending: false,
+        status: ids.length ? "ACTIVE" : "not_connected",
+        accounts: ids.map((id) => ({ id, status: current.get(integration.integrationId) === id ? "ACTIVE" : "STANDBY" })),
+      }];
+    }));
+  } catch {
+    return {};
+  }
+}
+
+function nangoIntegration(bot: Pick<BotRecord, "id" | "nango">, threadId: string, generation: string) {
   if (!nango.configured(cfg)) return Promise.resolve(null);
   return nango.mcpIntegration(cfg, {
     harnessUrl: `http://127.0.0.1:${PORT}`, botId: bot.id, threadId,
+    integrationIds: bot.nango,
     commsToken: mintInternalCapability({ botId: bot.id, threadId, generation, kind: "connectors", depth: 0, skillAuthoring: false, createdBots: 0, openedThreads: 0 }),
   });
 }
@@ -2961,10 +2998,13 @@ const wireTrustedApprovalBot = (bot: NonNullable<ReturnType<typeof store.bot>>) 
   return { ...rest, approvalMode: approvalModeFor(rest), mainThreadId: botMainThread(bot.id), avatarUrl: rest.avatarUrl ?? null, ...(tasks ? { tasks: tasks.map((task) => wireTask(task, bot.modelSelection, awaiting)) } : {}) };
 };
 
-function previewSystemPrompt(bot: BotRecord) {
+async function previewSystemPrompt(bot: BotRecord) {
   const persona = botPersona(bot);
   const instance = registry.get(bot.modelSelection.instanceId);
   const caps = instance?.adapter.capabilities;
+  const nangoIntegrations = caps?.nangoMcp === true && bot.composio !== false && nango.configured(cfg)
+    ? (await nango.connections(cfg, { integrationIds: bot.nango }).catch(() => [])).map((connection) => connection.integrationId)
+    : [];
   const teamComputer = inheritedTeamComputer(bot);
   const previewComputer = teamComputer ? "cloud" : bot.computer;
   const computerPromptKind = resolveComputerPromptKind({
@@ -3005,7 +3045,7 @@ function previewSystemPrompt(bot: BotRecord) {
     }, { note: previewPlan.note, cloudHome: Boolean(CLOUD_HOME), ownComputer: CLOUD_HOME && agentsMounted && lendingEnabled() ? sharedComputers.known(CLOUD_HOME_LENDER) : undefined }) },
     { id: "cloud-home", label: "My Cloud", text: CLOUD_HOME ? cloudHomePrompt(agentsMounted && lendingEnabled(), syncedFolders(DATA_DIR), sharedComputers.known(CLOUD_HOME_LENDER), CLOUD_PERSONAL) + firstHourHooks.prompt(bot.id, bot.threadId) : "" },
     { id: "composio", label: "Connected apps", text: caps?.composioMcp && bot.composio !== false && composio.configured(cfg) ? composioSystemPrompt(bot.connectorTools) + describeConnectorScopes(bot.connectorScopes) : "" },
-    { id: "nango", label: "Connected apps (Nango)", text: caps?.nangoMcp === true && bot.composio !== false && nango.configured(cfg) ? nangoSystemPrompt() : "" },
+    { id: "nango", label: "Connected apps (Nango)", text: caps?.nangoMcp === true && bot.composio !== false && nango.configured(cfg) ? nangoSystemPrompt(nangoIntegrations) : "" },
     { id: "highlevel", label: "HighLevel", text: caps?.highlevelMcp === true && highlevelHost.mounts(bot) ? highlevelHost.prompt(bot) : "" }, { id: "email", label: "Email", text: caps?.highlevelMcp === true ? emailHost.prompt(bot) : "" },
     ...phones.previewParts(bot, caps?.deviceMcp === true),
     { id: "mcp", label: "MCP servers", text: caps?.customMcp ? customMcpPrompt(Object.keys(engineMcpServers(bot)), mcpServersHost.off(bot)) : "" }, { id: "to-connect", label: "Connections to make", text: cloudConnections.prompt(bot) },
@@ -7966,7 +8006,7 @@ async function beginTurn(
         const bridge = await nangoIntegration(bot, threadId, dispatchClaimId);
         if (bridge) {
           integrations.nango = bridge;
-          nangoIntegrations = (await nango.connections(cfg).catch(() => [])).map((c) => c.integrationId);
+          nangoIntegrations = (await nango.connections(cfg, { integrationIds: bot.nango }).catch(() => [])).map((c) => c.integrationId);
         }
       }
       // User MCP servers' tools are never pre-allowed: every call rides the normal permission flow.
@@ -14692,26 +14732,25 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       }
       if (method === "POST" && path === "/api/internal/connectors/nango/mcp") {
         const body = await readInternalBody();
-        const stillEnabled = () => {
+        const currentBot = () => {
           const fresh = store.bot(internalCapability.botId);
-          return Boolean(fresh && fresh.composio !== false && nango.configured(cfg));
+          return fresh && fresh.composio !== false && nango.configured(cfg) ? fresh : null;
         };
-        if (!stillEnabled()) return json(res, 403, { error: "connected apps are not enabled for this bot" });
+        if (!currentBot()) return json(res, 403, { error: "connected apps are not enabled for this bot" });
         const abort = new AbortController();
         res.once("close", () => { if (!res.writableEnded) abort.abort(); });
         try {
-          const upstream = await nango.relayMcp(
-            cfg,
-            body,
-            Array.isArray(req.headers["mcp-session-id"])
+          const upstream = await nango.relayMcp(cfg, body, {
+            transportSessionId: Array.isArray(req.headers["mcp-session-id"])
               ? req.headers["mcp-session-id"][0]
               : req.headers["mcp-session-id"],
-            () => {
+            beforeSend: () => {
               requireActiveInternalCapability();
-              if (!stillEnabled()) throw new Error("Connected apps were disabled while this call waited.");
+              if (!currentBot()) throw new Error("Connected apps were disabled while this call waited.");
             },
-            abort.signal,
-          );
+            signal: abort.signal,
+            integrationIds: currentBot()?.nango,
+          });
           const headers: Record<string, string> = { "content-type": upstream.contentType, "cache-control": "no-store" };
           if (upstream.transportSessionId) headers["mcp-session-id"] = upstream.transportSessionId;
           res.writeHead(upstream.status, headers);
@@ -14745,10 +14784,35 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         if (!owner) return json(res, 403, { error: "conversation does not belong to this bot" });
         if (!/^[\w-]{8,100}$/.test(resumeKey)) return json(res, 400, { error: "invalid resume key" });
         if (!items.length || items.length > 12) return json(res, 400, { error: "one to twelve valid connection requests are required" });
-        if (!composio.configured(cfg) || owner.bot.composio === false) {
+        const nangoItems = items.filter((item) => item.source === "nango");
+        if (nangoItems.length && nangoItems.length !== items.length) {
+          return json(res, 400, { error: "one connection request may not mix Composio and Nango apps" });
+        }
+        const viaNango = nangoItems.length > 0;
+        if (owner.bot.composio === false || (viaNango ? !nango.configured(cfg) : !composio.configured(cfg))) {
           return json(res, 409, { error: "connected apps are not enabled for this bot" });
         }
-        if (owner.bot.connectorScopes) {
+        const nangoLabels = new Map<string, string>();
+        const nangoConnected = new Set<string>();
+        if (viaNango) {
+          const granted = owner.bot.nango?.length ? new Set(owner.bot.nango) : null;
+          const outside = granted ? slugs.find((slug) => !granted.has(slug)) : undefined;
+          if (outside) {
+            appendDecision(DATA_DIR, {
+              threadId, botId: owner.bot.id, botName: owner.bot.name,
+              tool: "nango_manage_connections", summary: outside, decision: "auto-denied", source: "connector-scope", rule: `scope:${outside}:app`,
+            });
+            return json(res, 403, { error: `${owner.bot.name} has not been given access to ${outside}; allow it under the bot's Access settings first` });
+          }
+          const [configured, connected] = await Promise.all([
+            nango.integrations(cfg),
+            nango.connections(cfg, { integrationIds: owner.bot.nango }),
+          ]);
+          for (const integration of configured) nangoLabels.set(integration.integrationId, integration.label);
+          for (const connection of connected) nangoConnected.add(connection.integrationId);
+          requireActiveInternalCapability();
+        }
+        if (!viaNango && owner.bot.connectorScopes) {
           const outside = slugs.find((slug) => !owner.bot.connectorScopes?.apps[slug]);
           if (outside) {
             appendDecision(DATA_DIR, {
@@ -14758,9 +14822,12 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
             return json(res, 403, { error: `${owner.bot.name} has not been given access to ${outside}; allow it under the bot's Access settings first` });
           }
         }
-        const scopedLine = managedPolicy.appsConnectRefusal(slugs) ?? teamConnections.connectRefusal(internalCapability, slugs); if (scopedLine) return json(res, 409, { error: scopedLine });
-        const authConfigNote = await composio.prepareConnectionAuthConfigs(cfg, items);
-        const connectionState: Record<string, { connected?: boolean }> = await composio.connectionStatus(cfg, slugs).catch(() => ({}));
+        if (!viaNango) {
+          const scopedLine = managedPolicy.appsConnectRefusal(slugs) ?? teamConnections.connectRefusal(internalCapability, slugs);
+          if (scopedLine) return json(res, 409, { error: scopedLine });
+        }
+        const authConfigNote = viaNango ? "" : await composio.prepareConnectionAuthConfigs(cfg, items);
+        const connectionState: Record<string, { connected?: boolean }> = viaNango ? {} : await composio.connectionStatus(cfg, slugs).catch(() => ({}));
         requireActiveInternalCapability();
         const messageIds: string[] = [];
         for (const item of items) {
@@ -14772,9 +14839,11 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
             messageIds.push(existing.id);
             continue;
           }
-          const toolkit = await composio.toolkitCard(cfg, item.slug);
+          const toolkit = viaNango
+            ? { label: nangoLabels.get(item.slug) ?? item.slug, blurb: "" }
+            : await composio.toolkitCard(cfg, item.slug);
           requireActiveInternalCapability();
-          const connected = connectionState[item.slug]?.connected === true;
+          const connected = viaNango ? nangoConnected.has(item.slug) : connectionState[item.slug]?.connected === true;
           const status = item.alias ? "required" : connected ? "connected" : "required";
           const language = threadLanguage(threadId);
           // The app catalog's own words, when it has some, are English; ours are in the person's language.
@@ -14785,6 +14854,7 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
             text: connectorCardText(toolkit.label, item.alias, language),
             ...(owner.group ? { from: { botId: owner.bot.id, name: owner.bot.name, color: owner.bot.color } } : {}),
             connector: {
+              ...(viaNango ? { source: "nango" as const } : {}),
               slug: item.slug,
               label: toolkit.label,
               description,
@@ -15119,7 +15189,7 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (m && method === "GET") {
       const bot = store.bot(m[1]);
       if (!bot) return json(res, 404, { error: "no such bot" });
-      return json(res, 200, previewSystemPrompt(bot));
+      return json(res, 200, await previewSystemPrompt(bot));
     }
     m = path.match(/^\/api\/bots\/([\w-]+)\/overview$/);
     if (m && method === "GET") {
@@ -15247,11 +15317,12 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     }
     if (method === "GET" && path === "/api/connectors/connected") {
       const availability = composio.connectorAvailability(cfg);
+      const nangoServices = await nangoServiceStates();
       if (availability !== "configured") {
         return json(res, 200, {
           configured: false,
           credentialStore: availability === "unreadable" ? "unavailable" : "ok",
-          services: {},
+          services: nangoServices,
         });
       }
       const inventory = await composio.connectedServicesInventory(cfg);
@@ -15259,7 +15330,7 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         configured: true,
         credentialStore: "ok",
         inventoryComplete: inventory.complete,
-        services: inventory.services,
+        services: { ...inventory.services, ...nangoServices },
       });
     }
     if (method === "GET" && path === "/api/connectors/tools") {
@@ -15297,6 +15368,77 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     m = path.match(/^\/api\/connectors\/([\w-]+)$/);
     if (m && method === "DELETE") { const removed = await composio.removeService(cfg, m[1]); void routineHolds?.connections("removed"); return json(res, 200, removed); }
 
+    // Nango's own app list, connections and credentials: the same "connected apps" surface, on the other runtime.
+    if (path === "/api/nango/integrations" && method === "GET") {
+      if (!nango.configured(cfg)) return json(res, 200, { configured: false, integrations: [] });
+      try {
+        return json(res, 200, { configured: true, integrations: await nango.integrations(cfg) });
+      } catch (error) {
+        return json(res, 200, { configured: true, integrations: [], error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    if (path === "/api/nango/connections" && method === "GET") {
+      if (!nango.configured(cfg)) return json(res, 200, { configured: false, connections: [] });
+      try {
+        const [all, pinned] = await Promise.all([nango.connectionList(cfg), nango.connections(cfg)]);
+        const current = new Map(pinned.map((connection) => [connection.integrationId, connection.connectionId]));
+        return json(res, 200, {
+          configured: true,
+          connections: all.map((connection) => ({ ...connection, active: current.get(connection.integrationId) === connection.connectionId })),
+        });
+      } catch (error) {
+        return json(res, 200, { configured: true, connections: [], error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    if (path === "/api/nango/connect" && method === "POST") {
+      if (!auth.scopes.includes("admin")) return json(res, 403, { error: "forbidden: this session lacks the admin scope" });
+      if (!nango.configured(cfg)) return json(res, 409, { error: "Nango is not configured: add its secret key in Settings → API keys" });
+      const body = (await readBody(req)) as { integrations?: unknown };
+      const requested = Array.isArray(body.integrations)
+        ? body.integrations.filter((id): id is string => typeof id === "string" && id.trim().length > 0).map((id) => id.trim())
+        : [];
+      try {
+        const session = await nango.createConnectSession(cfg, { integrationIds: requested.length ? requested : undefined });
+        return json(res, 200, { connectLink: session.connectLink, expiresAt: session.expiresAt });
+      } catch (error) {
+        return json(res, 502, { error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    if (path === "/api/nango/active" && method === "POST") {
+      if (!auth.scopes.includes("admin")) return json(res, 403, { error: "forbidden: this session lacks the admin scope" });
+      const body = await readBody(req);
+      const integrationId = typeof body.integrationId === "string" ? body.integrationId.trim() : "";
+      const connectionId = typeof body.connectionId === "string" ? body.connectionId.trim() : "";
+      if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(integrationId)) return json(res, 400, { error: "invalid integration id" });
+      const activeConnections = { ...cfg.nango?.activeConnections };
+      if (connectionId) activeConnections[integrationId] = connectionId;
+      else delete activeConnections[integrationId];
+      saveConfig({ nango: { ...cfg.nango, activeConnections } });
+      Object.assign(cfg, loadConfig());
+      broadcast({ kind: "config", ...configStatus() });
+      return json(res, 200, { activeConnections });
+    }
+    m = path.match(/^\/api\/nango\/connections\/([^/]+)\/([^/]+)$/);
+    if (m && method === "DELETE") {
+      if (!auth.scopes.includes("admin")) return json(res, 403, { error: "forbidden: this session lacks the admin scope" });
+      const integrationId = decodeURIComponent(m[1]!);
+      const connectionId = decodeURIComponent(m[2]!);
+      try {
+        await nango.deleteConnection(cfg, integrationId, connectionId);
+      } catch (error) {
+        return json(res, 502, { error: error instanceof Error ? error.message : String(error) });
+      }
+      if (cfg.nango?.activeConnections?.[integrationId] === connectionId) {
+        const activeConnections = { ...cfg.nango.activeConnections };
+        delete activeConnections[integrationId];
+        saveConfig({ nango: { ...cfg.nango, activeConnections } });
+        Object.assign(cfg, loadConfig());
+        broadcast({ kind: "config", ...configStatus() });
+      }
+      void routineHolds?.connections("removed");
+      return json(res, 200, { removed: true });
+    }
+
     // The browser auth URL goes only to this local UI and is never stored in the transcript.
     m = path.match(/^\/api\/bots\/([\w-]+)\/connector-cards\/([\w-]+)\/(authorize|status|resume|dismiss)$/);
     if (m) {
@@ -15312,6 +15454,19 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const connector = message.connector;
       // Members reach authorize for an MCP server's Sign in card; connecting an app stays an admin's.
       if (m[3] === "authorize" && !auth.scopes.includes("admin")) return json(res, 403, { error: "forbidden: this session lacks the admin scope" });
+      if (m[3] === "authorize" && method === "POST" && connector.source === "nango") {
+        if (store.bot(m[1])?.composio === false || !nango.configured(cfg)) return json(res, 409, { error: "connected apps are not enabled for this bot" });
+        store.patchMessage(threadId, message.id, { connector: { ...connector, status: "authorizing", error: undefined, dismissed: false } });
+        try {
+          const session = await nango.createConnectSession(cfg, { integrationIds: [connector.slug] });
+          void routineHolds?.connections("added");
+          return json(res, 200, { url: session.connectLink });
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          store.patchMessage(threadId, message.id, { connector: { ...connector, status: "failed", error: detail.slice(0, 180) } });
+          throw error;
+        }
+      }
       if (m[3] === "authorize" && method === "POST") { const refused = managedPolicy.appRefusal(connector.slug); if (refused) return json(res, 403, { error: refused, code: "managed_policy" });
         const alias = composio.normalizeAccountAlias(typeof body.alias === "string" ? body.alias : undefined) ?? connector.alias;
         store.patchMessage(threadId, message.id, { connector: { ...connector, alias, status: "authorizing", error: undefined, dismissed: false } });
@@ -15324,6 +15479,15 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           });
           throw error;
         }
+      }
+      if (m[3] === "status" && method === "GET" && connector.source === "nango") {
+        const connections = await nango.connections(cfg, { integrationIds: [connector.slug], fresh: true }).catch(() => []);
+        const connected = connections.length > 0;
+        store.patchMessage(threadId, message.id, {
+          connector: { ...connector, status: connected ? ("connected" as const) : ("authorizing" as const), error: undefined },
+        });
+        if (connected) maybeResumeConnectors(threadId, connector.resumeKey);
+        return json(res, 200, { connected, pending: !connected, status: connected ? "ACTIVE" : "not_connected" });
       }
       if (m[3] === "status" && method === "GET") {
         const service = (await composio.connectionStatus(cfg, [connector.slug]))[connector.slug];

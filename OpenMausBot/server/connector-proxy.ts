@@ -33,6 +33,8 @@ const SCHEMA_PROFILE = toolSchemaProfileFromEnv(process.env);
 const TOOL_LIMIT = toolLimitFromEnv(process.env);
 const APP_TOOLS = parseAppToolsEnv(process.env[APP_TOOLS_ENV]);
 const APP_TOOL_NAMES = process.env[APP_TOOL_NAMES_ENV] === "dotted" ? "dotted" : "plain";
+const NANGO = process.env.OMB_CONNECTOR_PROVIDER === "nango";
+const NANGO_MANAGE_TOOL = "nango_manage_connections";
 const MAX_RESPONSE_BYTES = 20 * 1024 * 1024;
 const INITIALIZE_RELAY_TIMEOUT_MS = 1_000;
 const RELAY_TIMEOUT_MS = 10 * 60_000;
@@ -141,6 +143,7 @@ interface ConnectorRequest {
   slug: string;
   alias?: string;
   authConfigId?: string;
+  source?: "nango";
 }
 
 const BAD_AUTH_CONFIG_ID = "MausNest showed no card: auth_config_id must be a Composio auth config id (ac_ and then letters "
@@ -204,6 +207,44 @@ function connectorAdds(args: unknown): { requests: ConnectorRequest[]; badAuthCo
   return { requests: checked, badAuthConfig };
 }
 
+const NANGO_INTEGRATION_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+
+const NANGO_TOOLS = [{
+  name: NANGO_MANAGE_TOOL,
+  description: "Ask the person to connect one or more apps this workspace can connect. MausNest shows a secure connection "
+    + "card; end the turn after calling this, and the task continues automatically when they finish.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      integrations: {
+        type: "array",
+        items: { type: "string" },
+        description: "Integration ids to connect, exactly as the connected-apps list names them.",
+      },
+    },
+    required: ["integrations"],
+  },
+}];
+
+/** Nango integration ids as strings or { integration } entries; aliases are not a Nango concept. */
+function nangoConnectorAdds(args: unknown): ConnectorRequest[] {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return [];
+  const raw = (args as { integrations?: unknown }).integrations;
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const requests: ConnectorRequest[] = [];
+  for (const item of raw) {
+    const row = item && typeof item === "object" && !Array.isArray(item) ? (item as Record<string, unknown>) : null;
+    const value = typeof item === "string" ? item : row?.integration ?? row?.slug ?? row?.name;
+    if (typeof value !== "string") continue;
+    const slug = value.trim();
+    if (!NANGO_INTEGRATION_ID.test(slug) || seen.has(slug)) continue;
+    seen.add(slug);
+    requests.push({ slug, source: "nango" });
+  }
+  return requests;
+}
+
 /** Resolves to the harness's line on which auth config each toolkit connects with, when it names one. */
 async function showConnectorCards(items: ConnectorRequest[]): Promise<string> {
   const response = await fetch(`${HARNESS}/api/internal/connectors/request`, {
@@ -226,8 +267,15 @@ function withAppTools(frame: Json): Json {
   return { ...frame, result: { ...result, tools: [...result.tools, ...added] } };
 }
 
-function rememberSchemas(frame: Json): Json {
-  const tools = (frame.result as { tools?: unknown } | undefined)?.tools;
+/** Nango's upstream lists its own meta tools; the connection card is ours, so the bridge adds it. */
+function withNangoTools(frame: Json): Json {
+  const result = frame.result as { tools?: unknown } | undefined;
+  if (!NANGO || !result || !Array.isArray(result.tools)) return frame;
+  if (result.tools.some((tool) => (tool as { name?: unknown })?.name === NANGO_MANAGE_TOOL)) return frame;
+  return { ...frame, result: { ...result, tools: [...result.tools, ...NANGO_TOOLS] } };
+}
+
+function rememberSchemas(frame: Json): Json {  const tools = (frame.result as { tools?: unknown } | undefined)?.tools;
   if (Array.isArray(tools)) {
     for (const tool of tools) {
       const { name, inputSchema } = (tool ?? {}) as { name?: unknown; inputSchema?: unknown };
@@ -286,9 +334,12 @@ async function handle(received: Json): Promise<void> {
     changed = fitted.changed;
     if (changed.length) message = { ...message, params: { ...given, arguments: fitted.args } };
     const params = (message.params ?? {}) as Json;
-    const { requests, badAuthConfig } = /MANAGE_CONNECTIONS$/i.test(name)
-      ? connectorAdds(params.arguments)
-      : { requests: [], badAuthConfig: false };
+    const nangoRequests = NANGO && name === NANGO_MANAGE_TOOL ? nangoConnectorAdds(params.arguments) : null;
+    const { requests, badAuthConfig } = nangoRequests
+      ? { requests: nangoRequests, badAuthConfig: false }
+      : /MANAGE_CONNECTIONS$/i.test(name)
+        ? connectorAdds(params.arguments)
+        : { requests: [], badAuthConfig: false };
     if (badAuthConfig) {
       send(textResult(id, BAD_AUTH_CONFIG_ID, true));
       return;
@@ -321,7 +372,7 @@ async function handle(received: Json): Promise<void> {
       : await relay(message);
     if (response && id !== undefined) {
       const name = String((message.params as Json | undefined)?.name ?? "");
-      send(method === "tools/list" ? fittedList(rememberSchemas(withAppTools(withAuthConfigParameter(ALLOWED_TOOLS ? filterToolsListFrame(response, ALLOWED_TOOLS, SERVICE_SLUGS) : response))))
+      send(method === "tools/list" ? fittedList(rememberSchemas(withNangoTools(withAppTools(withAuthConfigParameter(ALLOWED_TOOLS ? filterToolsListFrame(response, ALLOWED_TOOLS, SERVICE_SLUGS) : response)))))
         : method === "tools/call" ? withArgumentNotes(name, withSignedOutHint(message, response, SERVICE_SLUGS), changed) : response);
     }
   } catch (error) {

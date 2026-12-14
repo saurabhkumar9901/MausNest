@@ -33,6 +33,7 @@ import { inputCls } from "./field";
 import { openKeySettings } from "../keys/key-focus";
 import { KeysLink } from "../keys/KeysLink";
 import type { ConnectorScope, ConnectorScopes } from "../../../shared/connector-scopes";
+import { nangoIntegrationId } from "../../../shared/nango-apps";
 import type { useBotSettingsDerived } from "./useBotSettingsDerived";
 
 /**
@@ -669,6 +670,8 @@ export function AccessSection({
   const apps = useBotApps(bot);
   const inventoryReady = apps.phase === "ready";
   const connectedSlugs = apps.connectedSlugs;
+  const nangoSlugs = connectedSlugs.filter((slug) => nangoIntegrationId(slug) !== null);
+  const composioSlugs = connectedSlugs.filter((slug) => nangoIntegrationId(slug) === null);
   const appLabels = Object.fromEntries(apps.apps.map((app) => [app.slug, app.label]));
 
   const webhooks = state.webhooks.filter((webhook) => webhook.botId === bot.id);
@@ -733,9 +736,12 @@ export function AccessSection({
         </div>
         {connectedAppsEnabled && inventoryReady && (
           <>
-            {!draft && <ConnectorScopesControl connectedSlugs={connectedSlugs} labels={appLabels} scopes={bot.connectorScopes} onChange={(connectorScopes) => patch({ connectorScopes })} />}
+            {!draft && <ConnectorScopesControl connectedSlugs={composioSlugs} labels={appLabels} scopes={bot.connectorScopes} onChange={(connectorScopes) => patch({ connectorScopes })} />}
+            {!draft && nangoSlugs.length > 0 && (
+              <NangoAppsControl slugs={nangoSlugs} labels={appLabels} granted={bot.nango} onChange={(nango) => patch({ nango })} />
+            )}
             {/* Tool-level grants list Composio's tools; HighLevel's tools are scoped by read/write above. */}
-            <ConnectorToolsGrants bot={bot} patch={patch} slugs={connectedSlugs.filter((slug) => slug !== HIGHLEVEL_SLUG)} />
+            <ConnectorToolsGrants bot={bot} patch={patch} slugs={composioSlugs.filter((slug) => slug !== HIGHLEVEL_SLUG)} />
           </>
         )}
         {connectedAppsEnabled && connectedAppsConfigured && (
@@ -892,6 +898,51 @@ function ConnectorScopesControl({ connectedSlugs, labels = {}, scopes, onChange 
               className={cn("rounded px-2 py-0.5 text-[12px] font-medium", (scopes?.apps[slug] ?? null) === value ? "bg-raised text-ink" : "text-ink-secondary hover:text-ink")}>{label}</button>)}
         </div>
       </div>)}
+    </div>}
+  </div>;
+}
+
+/** Which of the local Nango integrations this bot may reach: no list means every one of them. */
+function NangoAppsControl({ slugs, labels = {}, granted, onChange }: {
+  slugs: string[];
+  labels?: Record<string, string>;
+  granted: string[] | undefined;
+  onChange: (integrations: string[] | null) => void;
+}) {
+  const integrationOf = (slug: string) => nangoIntegrationId(slug) ?? slug;
+  const all = slugs.map(integrationOf);
+  const limited = granted !== undefined && granted.length > 0;
+  const chosen = limited ? granted : all;
+  const toggle = (id: string) => {
+    if (!limited) {
+      const next = all.filter((candidate) => candidate !== id);
+      if (next.length) onChange(next);
+      return;
+    }
+    const next = chosen.includes(id) ? chosen.filter((candidate) => candidate !== id) : [...chosen, id];
+    onChange(next.length ? next : null);
+  };
+  return <div className="mt-3">
+    <div className="flex items-center justify-between gap-4">
+      <div className="text-[13px] text-ink-secondary">
+        {limited ? t("botAccess.nango.limited") : t("botAccess.nango.all")}
+      </div>
+      <Switch checked={limited} aria-label={t("botAccess.nango.limitLabel")} onClick={() => onChange(limited ? null : all)} />
+    </div>
+    {limited && <div className="mt-2 flex flex-col divide-y divide-hairline/20 rounded-lg bg-inset">
+      {slugs.map((slug) => {
+        const id = integrationOf(slug);
+        const checked = chosen.includes(id);
+        return <label key={slug} className="flex cursor-pointer items-center gap-2 px-3 py-1.5">
+          <input
+            type="checkbox"
+            checked={checked}
+            onChange={() => toggle(id)}
+            className="size-3.5 shrink-0 accent-accent"
+          />
+          <span className="min-w-0 truncate text-[13px] text-ink">{labels[slug] ?? slug}</span>
+        </label>;
+      })}
     </div>}
   </div>;
 }

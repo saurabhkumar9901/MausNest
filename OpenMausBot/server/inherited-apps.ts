@@ -7,12 +7,13 @@ export interface AppGrants {
   composio?: boolean;
   connectorTools?: Record<string, ConnectorToolGrant>;
   connectorScopes?: ConnectorScopes;
+  nango?: string[];
   mcpServers?: string[];
 }
 
 type Placed = Pick<OwnedBot, "createdBy" | "reportsTo" | "defaultBot"> & { visibility?: BotVisibility };
 
-const GRANTS = ["composio", "connectorTools", "connectorScopes", "mcpServers"] as const;
+const GRANTS = ["composio", "connectorTools", "connectorScopes", "nango", "mcpServers"] as const;
 const audience = (bot: Placed) => JSON.stringify(bot.visibility ?? "everyone");
 
 /** The connected apps a bot a Chief creates starts with: a copy of the Chief's own grants and levels, never more.
@@ -21,11 +22,14 @@ const audience = (bot: Placed) => JSON.stringify(bot.visibility ?? "everyone");
  * On a Team Cloud a grant names an app, never a connection: whose connection a turn uses stays the relay's call. */
 export function appsFromCreator(creator: AppGrants & Placed, created: Placed): AppGrants {
   if (botOwner(creator) !== botOwner(created) || audience(creator) !== audience(created)) {
-    return { composio: false, connectorTools: {}, mcpServers: [] };
+    return { composio: false, connectorTools: {}, nango: [], mcpServers: [] };
   }
   const grants: AppGrants = {};
   for (const key of GRANTS) if (creator[key] !== undefined) Object.assign(grants, { [key]: structuredClone(creator[key]) });
   // Absent would mean every tool once connected apps are turned on.
-  if (grants.composio === false) grants.connectorTools ??= {};
+  if (grants.composio === false) {
+    grants.connectorTools ??= {};
+    grants.nango ??= [];
+  }
   return grants;
 }

@@ -380,6 +380,9 @@ export interface WireBot extends DefaultBotFields, BotAccessFields {
    * none. Grants never travel in shareable exports. */
   connectorTools?: Record<string, ConnectorToolGrant>;
   connectorScopes?: { apps: Record<string, "read" | "write"> };
+  /** Nango integration ids this bot may reach; absent or empty defers to `composio` (unset/true = every
+   * integration, false = none). Travels in shareable exports only as the tokens themselves. */
+  nango?: string[];
   outbound?: { policy: "ask" | "allow"; dailyCap: number };
   /** Which of a paired phone's apps this bot may use; absent: every bot may use what the phone allows (shared/phone-apps.ts). */
   phoneApps?: import("./phone-apps.ts").PhoneApps;

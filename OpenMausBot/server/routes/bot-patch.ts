@@ -300,6 +300,14 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
           patch.connectorTools = parsed.grants;
         }
       }
+      // null and [] both mean every integration the deployment allows.
+      if (body.nango !== undefined) {
+        if (body.nango === null) patch.nango = undefined;
+        else if (!Array.isArray(body.nango) || body.nango.length > 100
+          || body.nango.some((id: unknown) => typeof id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(id))) {
+          return json(res, 400, { error: "nango must be a list of integration ids, or null" });
+        } else patch.nango = [...new Set(body.nango as string[])];
+      }
       if (body.parkDirectMessages !== undefined) {
         if (typeof body.parkDirectMessages !== "boolean") return json(res, 400, { error: "parkDirectMessages must be true or false" });
         patch.parkDirectMessages = body.parkDirectMessages;
@@ -595,12 +603,14 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
       // Known gap: outside the packaged desktop, loopback is the owner, so these loosenings are one curl from
       // the bot they constrain. An originless, session-less loopback caller may loosen only while every bot is idle.
       const loosened: string[] = [];
-      const trustPatch = patch as Pick<Partial<BotRecord>, "outbound" | "connectorScopes" | "fallback">;
+      const trustPatch = patch as Pick<Partial<BotRecord>, "outbound" | "connectorScopes" | "nango" | "fallback">;
       if (body.outbound !== undefined && trustPatch.outbound?.policy === "allow" &&
           (existingBot?.outbound?.policy !== "allow" || trustPatch.outbound.dailyCap > existingBot.outbound.dailyCap)) loosened.push("outbound");
       if (body.connectorScopes !== undefined && existingBot?.connectorScopes &&
           (!trustPatch.connectorScopes || Object.entries(trustPatch.connectorScopes.apps).some(([slug, scope]) =>
             !existingBot.connectorScopes!.apps[slug] || (scope === "write" && existingBot.connectorScopes!.apps[slug] === "read")))) loosened.push("connectorScopes");
+      if (body.nango !== undefined && Array.isArray(existingBot?.nango) &&
+          (trustPatch.nango === undefined || trustPatch.nango.some((id) => !existingBot.nango!.includes(id)))) loosened.push("nango");
       if (body.phoneApps !== undefined && existingBot) {
         // Compare effective grants: clearing falls back to every app.
         const before = phoneAppsFor(existingBot);

@@ -10,6 +10,11 @@ export interface ToolkitCard {
   noAuth?: boolean;
   domain: string | null;
   categories?: string[];
+  /** Which runtime holds the app: absent means Composio's catalogue. */
+  source?: "nango";
+  integrationId?: string;
+  /** Credential fields the Nango integration is still missing: it cannot connect until they are filled in there. */
+  missingFields?: string[];
 }
 
 /** An app's logo, then its site's favicon, then its initial. */

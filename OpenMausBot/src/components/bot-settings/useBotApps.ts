@@ -8,8 +8,8 @@ import { api, type Bot } from "@/state/store";
 import type { ConnectorScope } from "../../../shared/connector-scopes";
 import { EMAIL_SLUG, type EmailStatus } from "../../../shared/email";
 import { preloadConnectedApps, type ConnectorInventory } from "@/lib/connected-apps";
+import { nangoIntegrationId } from "../../../shared/nango-apps";
 import type { ToolkitCard } from "../ServiceIcon";
-
 export interface BotApp {
   slug: string;
   label: string;
@@ -50,7 +50,7 @@ export function emailAppCard(): Pick<ToolkitCard, "logo" | "domain" | "label"> &
 }
 
 export function botAppsFrom(
-  bot: Pick<Bot, "composio" | "connectorScopes" | "connectorTools">,
+  bot: Pick<Bot, "composio" | "connectorScopes" | "connectorTools" | "nango">,
   inventory: ConnectorInventory | null,
   cards: ReadonlyMap<string, ToolkitCard>,
   highlevel: HighLevelStatus | null = null,
@@ -72,6 +72,11 @@ export function botAppsFrom(
     if (slug === EMAIL_SLUG && email?.state === "connected") {
       const { blurb, ...card } = emailAppCard();
       return { slug, label: card.label, blurb, card, scope: botAppScope(bot, slug) };
+    }
+    const state = inventory.services[slug];
+    if (nangoIntegrationId(slug) !== null && state?.source === "nango") {
+      const label = state.label ?? slugLabel(state.integrationId ?? slug);
+      return { slug, label, blurb: "", card: { logo: state.logo ?? null, domain: null, label }, scope: botAppScope(bot, slug) };
     }
     const card = cards.get(slug);
     const label = card?.label ?? slugLabel(slug);

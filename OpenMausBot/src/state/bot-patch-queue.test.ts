@@ -163,6 +163,7 @@ describe("bot patch queue", () => {
           computer: patch.computer ?? undefined,
           connectorTools: patch.connectorTools ?? undefined,
           connectorScopes: patch.connectorScopes ?? undefined,
+          nango: patch.nango ?? undefined,
           phoneApps: patch.phoneApps ?? undefined,
           peers: patch.peers ?? undefined,
         });

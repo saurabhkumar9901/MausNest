@@ -39,10 +39,12 @@ beforeEach(() => { vi.stubGlobal("window", {}); fixture.instances = []; fixture.
 afterEach(() => vi.unstubAllGlobals());
 
 describe("connected apps in bot settings", () => {
-  it("lets the engine use connected apps through either Composio's MCP or the native HighLevel one", () => {
+  it("lets the engine use connected apps through Composio's MCP, the native HighLevel one or Nango", () => {
     fixture.instances = engine({ composioMcp: true });
     expect(derive().canUseConnectedApps).toBe(true);
     fixture.instances = engine({ highlevelMcp: true });
+    expect(derive().canUseConnectedApps).toBe(true);
+    fixture.instances = engine({ nangoMcp: true });
     expect(derive().canUseConnectedApps).toBe(true);
     fixture.instances = engine({ dataMcp: true });
     expect(derive().canUseConnectedApps).toBe(false);
@@ -50,12 +52,14 @@ describe("connected apps in bot settings", () => {
     expect(derive().canUseConnectedApps).toBe(false);
   });
 
-  it("counts a connected HighLevel as configured connected apps even without the Composio service", () => {
+  it("counts a connected HighLevel or a configured Nango as configured connected apps even without the Composio service", () => {
     expect(derive().connectedAppsConfigured).toBe(false);
     fixture.highlevel = { state: "connected", location: { id: "loc_1", name: "Example Profiles" } };
     expect(derive().connectedAppsConfigured).toBe(true);
     fixture.highlevel = { state: "needs-sign-in" };
     expect(derive().connectedAppsConfigured).toBe(false);
+    fixture.config = { nango: { configured: true } };
+    expect(derive().connectedAppsConfigured).toBe(true);
     fixture.config = { composio: { configured: true } };
     expect(derive().connectedAppsConfigured).toBe(true);
   });

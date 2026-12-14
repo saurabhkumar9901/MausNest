@@ -12,6 +12,7 @@ import { mcpSignInLink } from "@/lib/mcp-sign-in";
 import { pollConnector } from "@/lib/connector-poll";
 import { connectorConnect } from "@/lib/product-events";
 import { managedConnectorUnavailableReason } from "../../shared/connector-availability";
+import { nangoIntegrationId, nangoSlug } from "../../shared/nango-apps";
 import { connectorServiceAccess, isConnectorToolGrantShape } from "@/lib/connector-grants";
 import {
   accountAliasTaken,
@@ -110,15 +111,22 @@ export type AppsFilter = "all" | "connected" | "mcp";
 
 export const APPS_PREVIEW_COUNT = 48;
 
+const NANGO_STATUS_CHECK_MS = 4_000;
+const NANGO_WATCH_MS = 7 * 60_000;
+
 export const USED_BY_AVATAR_SIZE = 16;
 
 export function botsUsingService(bots: Bot[], instances: InstanceInfo[], slug: string): Bot[] {
+  const integrationId = nangoIntegrationId(slug);
   return bots.filter((bot) =>
     !bot.hidden &&
     bot.composio !== false &&
-    instances.find((instance) => instance.instanceId === bot.modelSelection.instanceId)
-      ?.capabilities?.composioMcp === true &&
-    connectorServiceAccess(bot.connectorTools, slug).level !== "none");
+    (integrationId
+      ? instances.find((instance) => instance.instanceId === bot.modelSelection.instanceId)
+        ?.capabilities?.nangoMcp === true && (bot.nango === undefined || bot.nango.includes(integrationId))
+      : instances.find((instance) => instance.instanceId === bot.modelSelection.instanceId)
+        ?.capabilities?.composioMcp === true &&
+        connectorServiceAccess(bot.connectorTools, slug).level !== "none"));
 }
 
 export function PluginsPanel() {
@@ -158,6 +166,7 @@ export function PluginsPanel() {
   const [xConnected, setXConnected] = useState<boolean | null>(null);
   const [postizConnected, setPostizConnected] = useState<boolean | null>(null);
   const [emailConnected, setEmailConnected] = useState<boolean | null>(null);
+  const [nangoCards, setNangoCards] = useState<ToolkitCard[]>([]);
 
   const polls = useRef(new Map<string, () => void>());
   const statusGenerations = useRef(new Map<string, number>());
@@ -265,6 +274,22 @@ export function PluginsPanel() {
         setCards((current) => current ?? []);
         setError(lacksAdminScope(e) ? { key: "connectors.adminOnly" } : e.message);
       });
+    api("/api/nango/integrations")
+      .then((r) => {
+        if (!alive) return;
+        const integrations = Array.isArray(r.integrations) ? r.integrations : [];
+        setNangoCards(integrations.map((integration: { integrationId: string; label: string; provider: string; logo?: string; missingFields?: string[] }) => ({
+          slug: nangoSlug(integration.integrationId),
+          label: integration.label,
+          blurb: integration.provider,
+          logo: integration.logo ?? null,
+          domain: null,
+          source: "nango" as const,
+          integrationId: integration.integrationId,
+          missingFields: integration.missingFields ?? [],
+        })));
+      })
+      .catch(() => {});
     return () => {
       alive = false;
     };
@@ -399,7 +424,115 @@ export function PluginsPanel() {
       .finally(() => setBusySlug(null));
   };
 
-  const matching = (cards ?? []).filter((c) => (!managedConnectorUnavailableReason(mode, c.slug) || hasActiveConnection(status[c.slug]))
+  const refreshNango = useCallback(async (integrationId: string) => {
+    const slug = nangoSlug(integrationId);
+    const result = await api("/api/nango/connections");
+    const connections = (Array.isArray(result.connections) ? result.connections : []) as Array<{ integrationId: string; connectionId: string; active?: boolean }>;
+    const mine = connections.filter((connection) => connection.integrationId === integrationId);
+    setStatus((current) => ({
+      ...current,
+      [slug]: {
+        ...current[slug],
+        source: "nango",
+        integrationId,
+        connected: mine.length > 0,
+        pending: false,
+        status: mine.length ? "ACTIVE" : "not_connected",
+        accounts: mine.map((connection) => ({ id: connection.connectionId, status: connection.active ? "ACTIVE" : "STANDBY" })),
+      },
+    }));
+  }, []);
+
+  const startNangoPolling = (slug: string, integrationId: string) => {
+    polls.current.get(slug)?.();
+    let live = true;
+    const startedAt = Date.now();
+    const stop = () => {
+      live = false;
+      clearInterval(timer);
+    };
+    const tick = () => {
+      if (!live) return;
+      void api("/api/nango/connections").then((result) => {
+        if (!live) return;
+        const connections = (Array.isArray(result.connections) ? result.connections : []) as Array<{ integrationId: string; connectionId: string; active?: boolean }>;
+        const mine = connections.filter((connection) => connection.integrationId === integrationId);
+        if (!mine.length) return;
+        stop();
+        if (polls.current.get(slug) === stop) polls.current.delete(slug);
+        setStatus((current) => ({
+          ...current,
+          [slug]: {
+            ...current[slug],
+            source: "nango",
+            integrationId,
+            connected: true,
+            pending: false,
+            status: "ACTIVE",
+            accounts: mine.map((connection) => ({ id: connection.connectionId, status: connection.active ? "ACTIVE" : "STANDBY" })),
+          },
+        }));
+      }).catch(() => {});
+    };
+    const timer = setInterval(() => {
+      if (Date.now() - startedAt >= NANGO_WATCH_MS) {
+        stop();
+        if (polls.current.get(slug) === stop) polls.current.delete(slug);
+      } else tick();
+    }, NANGO_STATUS_CHECK_MS);
+    polls.current.set(slug, stop);
+  };
+
+  const connectNango = async (integrationId: string) => {
+    if (busySlug || opening.current) return;
+    const launch = reserveConnectionPage();
+    opening.current = launch;
+    const slug = nangoSlug(integrationId);
+    setBusySlug(slug);
+    setError(null);
+    try {
+      const result = await api("/api/nango/connect", { method: "POST", body: JSON.stringify({ integrations: [integrationId] }) });
+      if (opening.current !== launch) return;
+      const url = mcpSignInLink(typeof result.connectLink === "string" ? result.connectLink : null);
+      if (!url) throw new Error(t("connectors.invalidAuthorizationUrl"));
+      setPendingUrls((current) => ({ ...current, [slug]: { url, createdAt: Date.now() } }));
+      setStatus((current) => ({
+        ...current,
+        [slug]: { ...current[slug], source: "nango", integrationId, connected: current[slug]?.connected ?? false, pending: true, status: "INITIATED" },
+      }));
+      startNangoPolling(slug, integrationId);
+      if (!await launch.open(url) && opening.current === launch) {
+        setError({ key: "connectors.popupBlockedContinue" });
+      }
+    } catch (e) {
+      if (opening.current === launch) setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      launch.cancel();
+      if (opening.current === launch) {
+        opening.current = null;
+        setBusySlug(null);
+      }
+    }
+  };
+
+  const chooseNangoAccount = (integrationId: string, connectionId: string | null) => {
+    setBusySlug(nangoSlug(integrationId));
+    api("/api/nango/active", { method: "POST", body: JSON.stringify({ integrationId, connectionId }) })
+      .then(() => refreshNango(integrationId))
+      .catch((e) => setError(e.message))
+      .finally(() => setBusySlug(null));
+  };
+
+  const disconnectNango = (integrationId: string, connectionId: string) => {
+    setBusySlug(nangoSlug(integrationId));
+    api(`/api/nango/connections/${encodeURIComponent(integrationId)}/${encodeURIComponent(connectionId)}`, { method: "DELETE" })
+      .then(() => refreshNango(integrationId))
+      .catch((e) => setError(e.message))
+      .finally(() => setBusySlug(null));
+  };
+
+  const catalogCards = [...(cards ?? []), ...nangoCards];
+  const matching = catalogCards.filter((c) => (!managedConnectorUnavailableReason(mode, c.slug) || hasActiveConnection(status[c.slug]))
     && (!search || `${c.label} ${c.slug} ${connectorDescription(c)}`.toLowerCase().includes(search.toLowerCase())));
   const isConnected = (slug: string) => Boolean(status[slug]?.connected || status[slug]?.accounts?.length);
   const filter: AppsFilter = surface === "mcp" ? "mcp" : tab === "connected" ? "connected" : "all";
@@ -431,7 +564,7 @@ export function PluginsPanel() {
     if (surface !== "apps") dispatch({ type: "togglePlugins", open: true, surface: "apps" });
   };
 
-  const ranked = rankCategories([...(cards ?? []), POSTIZ_CATALOG_CARD], undefined, POSTIZ_CATALOG_CARD.categories);
+  const ranked = rankCategories([...catalogCards, POSTIZ_CATALOG_CARD], undefined, POSTIZ_CATALOG_CARD.categories);
   const moreCategories = ranked.more;
   const categoryInMore = category !== null && moreCategories.includes(category);
   const inCategoryView = filter === "all" && category !== null;
@@ -444,7 +577,7 @@ export function PluginsPanel() {
   const allCards = sectioned ? allSection?.cards ?? [] : categoryCards;
   const allCapped = sectioned && !showAllApps && allCards.length > APPS_PREVIEW_COUNT;
   const allShown = allCapped ? allCards.slice(0, APPS_PREVIEW_COUNT) : allCards;
-  const connectedCards = (cards ?? []).filter((card) => hasActiveConnection(status[card.slug]));
+  const connectedCards = catalogCards.filter((card) => hasActiveConnection(status[card.slug]));
   const pickCategory = (next: string | null) => {
     setCategory(next);
     setTab("marketplace");
@@ -661,7 +794,7 @@ export function PluginsPanel() {
                   title={t("apps.section.connected")}
                   viewAll={section.cards.length > CATEGORY_SECTION_SIZE ? { label: t("apps.viewAll"), onClick: () => chooseFilter("connected") } : undefined}
                 >
-                  {section.cards.slice(0, CATEGORY_SECTION_SIZE).map((card) => renderTile(card))}
+                  {section.cards.slice(0, CATEGORY_SECTION_SIZE).map((card) => renderCard(card))}
                 </AppsSection>
               ) : (
                 <AppsSection
@@ -670,7 +803,7 @@ export function PluginsPanel() {
                   title={appCategoryLabel(section.category)}
                   viewAll={section.more ? { label: t("apps.viewAll"), onClick: () => pickCategory(section.category) } : undefined}
                 >
-                  {section.cards.map((card) => renderTile(card))}
+                  {section.cards.map((card) => renderCard(card))}
                 </AppsSection>
               ))}
               <AppsSection
@@ -737,7 +870,7 @@ export function PluginsPanel() {
                   <HighLevelCard refreshKey={cardsRefresh} onConnection={setHighLevelConnected} />
                 </div>
                 <div data-native-card="postiz" className={postizHere ? "contents" : "hidden"}><PostizCard refreshKey={cardsRefresh} onConnection={setPostizConnected} /></div>
-                {allShown.map((card) => renderTile(card))}
+                {allShown.map((card) => renderCard(card))}
               </AppsSection>
             </div>
           )}
@@ -752,7 +885,138 @@ export function PluginsPanel() {
     </div>
   );
 
-  function renderTile(card: ToolkitCard) {
+  function renderNangoCard(card: ToolkitCard) {
+    const integrationId = card.integrationId ?? nangoIntegrationId(card.slug);
+    if (!integrationId) return null;
+    const serviceStatus = status[card.slug];
+    const accounts = serviceStatus?.accounts ?? [];
+    const connected = hasActiveConnection(serviceStatus);
+    const pending = serviceStatus?.pending === true;
+    const pendingAuthorization = pending ? pendingUrls[card.slug] : undefined;
+    const authorizationUrl = reusableConnectionUrl(pendingAuthorization);
+    const busy = busySlug === card.slug;
+    const missing = (card.missingFields?.length ?? 0) > 0;
+    const nangoBase = (state.config?.nango?.baseUrl?.trim() || "http://localhost:3003").replace(/\/+$/, "");
+    const description = missing
+      ? t("connectors.nango.setupNeeded")
+      : pending
+        ? authorizationUrl
+          ? t("connectors.finishSetup")
+          : t("connectors.finishSetupOrDisconnect")
+        : card.blurb || t("connectors.card.connectSecurely");
+    return (
+      <div
+        key={card.slug}
+        data-app-tile={card.slug}
+        className="flex min-w-0 flex-col rounded-xl px-2 py-2 transition-colors hover:bg-raised/40"
+      >
+        <div className="flex items-center gap-3">
+          <ServiceIcon card={card} className="size-10 shrink-0 rounded-[10px]" />
+          <div className="min-w-0 flex-1">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="truncate text-[14px] font-semibold leading-5 text-ink">{card.label}</span>
+              <span className="shrink-0 rounded-full bg-raised px-1.5 text-[10px] font-medium uppercase tracking-wide text-ink-secondary">
+                {t("connectors.nango.badge")}
+              </span>
+              {connected && !pending && (
+                <Check size={13} strokeWidth={2.5} className="shrink-0 text-success" aria-label={t("apps.connected")} />
+              )}
+            </div>
+            <div className="truncate text-[13px] leading-[18px] text-ink-secondary" title={description}>
+              {description}
+            </div>
+          </div>
+          {missing ? (
+            <a
+              href={`${nangoBase}/`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex h-7 min-w-[64px] shrink-0 items-center justify-center rounded-full bg-control/80 px-3 text-[13px] font-medium leading-5 text-ink transition-colors hover:bg-raised-hover"
+            >
+              {t("connectors.nango.openSetup")}
+            </a>
+          ) : (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                if (pending) {
+                  const url = reusableConnectionUrl(pendingAuthorization);
+                  if (url) void openConnectUrl(url).catch((e) => setError(e.message));
+                  else void refreshNango(integrationId);
+                  return;
+                }
+                void connectNango(integrationId);
+              }}
+              className="inline-flex h-7 min-w-[64px] shrink-0 items-center justify-center gap-2 rounded-full bg-control/80 px-3 text-[13px] font-medium leading-5 text-ink transition-colors hover:bg-raised-hover disabled:opacity-40"
+            >
+              {busy ? (
+                <Loader2 size={14} className="animate-spin" />
+              ) : (
+                connectorActionLabel("ready", {
+                  busy,
+                  included: false,
+                  canContinue: Boolean(authorizationUrl),
+                  pending,
+                  reconnect: false,
+                  hasAccounts: accounts.length > 0,
+                  failed: false,
+                })
+              )}
+            </button>
+          )}
+        </div>
+        <div className="ps-[52px]">
+          {authorizationUrl && (
+            <a href={authorizationUrl} target="_blank" rel="noopener noreferrer" className="mt-1.5 inline-block text-[12px] text-accent-text underline underline-offset-2">
+              {t("connectors.openAuthorizationPage")}
+            </a>
+          )}
+          {accounts.length > 0 && (
+            <div className="mt-1.5 space-y-0.5">
+              {accounts.map((account) => {
+                const active = /^active$/i.test(account.status);
+                return (
+                  <div key={account.id} className="flex min-w-0 items-center gap-2 text-[12px] leading-5">
+                    {active ? <Check size={12} className="shrink-0 text-success" /> : <span className="size-3 shrink-0" />}
+                    <span className="min-w-0 truncate text-ink" title={account.status.toLowerCase()}>
+                      {account.id}
+                      <span className="text-ink-secondary"> · {account.status.toLowerCase()}</span>
+                    </span>
+                    {!active && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => chooseNangoAccount(integrationId, account.id)}
+                        className="ms-auto shrink-0 rounded-full px-2 text-[12px] font-medium leading-5 text-accent-text transition-colors hover:bg-raised-hover disabled:opacity-40"
+                      >
+                        {t("connectors.action.use")}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        if (!window.confirm(disconnectAccountConfirmation(card.label, account))) return;
+                        disconnectNango(integrationId, account.id);
+                      }}
+                      className={cn("shrink-0 rounded-full px-2 text-[12px] font-medium leading-5 text-ink-secondary transition-colors hover:bg-danger/10 hover:text-danger disabled:opacity-40", active && "ms-auto")}
+                      aria-label={t("connectors.disconnectAria", { account: account.id, service: card.label })}
+                    >
+                      {t("connectors.disconnect")}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  function renderCard(card: ToolkitCard) {
+    if (card.source === "nango") return renderNangoCard(card);
     const serviceStatus = status[card.slug];
     const failed = serviceStatus?.status && /^(expired|failed)$/i.test(serviceStatus.status);
     const pending = serviceStatus?.pending && !failed;

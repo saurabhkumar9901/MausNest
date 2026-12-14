@@ -49,6 +49,7 @@ export type BotPatch = Partial<
   computer?: Bot["computer"] | null;
   connectorTools?: Bot["connectorTools"] | null;
   connectorScopes?: Bot["connectorScopes"] | null;
+  nango?: Bot["nango"] | null;
   phoneApps?: Bot["phoneApps"] | null;
   peers?: string[] | null;
   acknowledgeLocalAuto?: boolean;
@@ -65,11 +66,11 @@ export function useBotSettingsDerived(bot: Bot) {
   const approvalMode = approvalModeFor(bot);
   const trustedModesAvailable = Boolean(window.ogb?.approvals && capabilities.host.packaged);
   const canCoordinate = engine?.capabilities?.agentsMcp === true;
-  // Connected apps reach a bot through Composio's MCP or the native HighLevel one; either lets the switch work.
-  const canUseConnectedApps = engine?.capabilities?.composioMcp === true || engine?.capabilities?.highlevelMcp === true;
+  // Connected apps reach a bot through Composio's MCP, the native HighLevel one or the local Nango bridge.
+  const canUseConnectedApps = engine?.capabilities?.composioMcp === true || engine?.capabilities?.highlevelMcp === true || engine?.capabilities?.nangoMcp === true;
   // A native HighLevel connection counts as a connected app even where the Composio service is not set up (a Cloud home).
   const highlevel = useHighLevelStatus();
-  const connectedAppsConfigured = state.config?.composio?.configured === true || highLevelConnected(highlevel);
+  const connectedAppsConfigured = state.config?.composio?.configured === true || state.config?.nango?.configured === true || highLevelConnected(highlevel);
   const connectedAppsEnabled = bot.composio !== false;
   const connectorGrantState: ConnectorGrantsState = connectorGrantsState(bot);
   const canUseBrowser = engine?.capabilities?.browserMcp === true;

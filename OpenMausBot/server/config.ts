@@ -385,6 +385,8 @@ const appConfigSchema = z.object({
     ).optional(),
     secretKey: optionalText,
     integrations: z.array(z.string().trim().min(1).max(128)).max(100).optional(),
+    /** The connection each integration acts as when the project holds more than one for it. */
+    activeConnections: z.record(z.string().trim().min(1).max(128), z.string().trim().min(1).max(512)).optional(),
   }).optional(),
   box: z.object({ token: optionalText }).optional(),
   vps: vpsConfigSchema.optional(),
@@ -507,7 +509,7 @@ export interface AppConfig extends HelperConfig {
   billing?: { currency?: string; prices?: Record<string, { inputPerMillion: number; outputPerMillion: number; cachedInputPerMillion?: number }> };
   openaiCompat?: { key?: string; url?: string; model?: string; provider?: string };
   composio?: { apiKey?: string; userId?: string; sessionId?: string };
-  nango?: { baseUrl?: string; secretKey?: string; integrations?: string[] };
+  nango?: { baseUrl?: string; secretKey?: string; integrations?: string[]; activeConnections?: Record<string, string> };
   /** Boat token (ascii.dev renamed Box to Boat); config key "box", env BOX_TOKEN. */
   box?: { token?: string };
   /** A named host from the user's SSH config. Authentication stays with SSH. */

@@ -197,8 +197,11 @@ function connectorServiceLabel(slug: string): string {
 
 /** Lists the connected integration IDs so the agent can reach them with nango_proxy even when no pre-defined tool matches. */
 export function nangoSystemPrompt(integrations: readonly string[] = []): string {
-  const list = integrations.length ? ` Connected integrations (these ARE connected, do not say otherwise): ${integrations.map((id) => `"${id}"`).join(", ")}.` : "";
-  return ` The user's connected apps are reachable through Nango.${list} For each connected integration, call nango_tool_search first. If nango_tool_search returns no tool for a provider, that does NOT mean the app is disconnected — the tools are simply not pre-defined. In that case you MUST use nango_proxy with that integration's id to make an authenticated HTTP request to its API directly. For Gmail specifically, call nango_proxy with integration "google-mail", method "GET", path "/gmail/v1/users/me/messages", and query_params {"maxResults": "10"}. Do not tell the user Gmail is not connected and do not ask them to connect it — it is already connected. Reach for nango_proxy before telling the user you have no access to a service.`;
+  const list = integrations.length
+    ? ` Connected integrations (these ARE connected, do not say otherwise): ${integrations.map((id) => `"${id}"`).join(", ")}.`
+    : "";
+  const offer = " If a needed app is not connected, call nango_manage_connections with its integration id to show the user a connection card, then end the turn; the task continues automatically once they finish.";
+  return ` The user's connected apps are reachable through Nango.${list} For a connected integration, call nango_tool_search first. If nango_tool_search returns no tool for a provider, that does NOT mean the app is disconnected — the tools are simply not pre-defined; use nango_proxy with that integration's id to make an authenticated HTTP request to its API directly. Reach for nango_proxy before telling the user you have no access to an app.${offer} These connections let you use an app's API when you run; they do not make you run when something happens in that app.`;
 }
 
 export function customMcpPrompt(names: string[], off: ReadonlyArray<{ name: string; error: string }> = []): string {

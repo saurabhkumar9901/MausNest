@@ -149,7 +149,7 @@ describe("nango relayMcp", () => {
     });
 
     let sends = 0;
-    const result = await nango.relayMcp(config("sk-retry"), { jsonrpc: "2.0", id: 1, method: "tools/list" }, undefined, () => { sends += 1; });
+    const result = await nango.relayMcp(config("sk-retry"), { jsonrpc: "2.0", id: 1, method: "tools/list" }, { beforeSend: () => { sends += 1; } });
 
     expect(sessions).toBe(2);
     expect(sends).toBe(2);
@@ -169,7 +169,7 @@ describe("nango relayMcp", () => {
       return json({ jsonrpc: "2.0", id: 1, result: {} });
     });
 
-    await nango.relayMcp(config("sk-transport"), { jsonrpc: "2.0", id: 1, method: "tools/list" }, "transport-given");
+    await nango.relayMcp(config("sk-transport"), { jsonrpc: "2.0", id: 1, method: "tools/list" }, { transportSessionId: "transport-given" });
     expect(calls.at(-1)?.init.headers).toMatchObject({ "mcp-session-id": "transport-given" });
   });
 });
